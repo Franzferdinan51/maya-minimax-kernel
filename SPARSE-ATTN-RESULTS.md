@@ -86,3 +86,68 @@ walks each query's kept blocks and accumulates attention online,
 flash-style, without materialising the gather), which is the
 maya-minimax-kernel repo's next piece, ahead of the Strata transplant
 (Strata's mm3 will inherit whichever consumer wins).
+
+---
+
+## Addendum 2026-11-28 (evening): the fused kernel, the barrier, real-world contexts
+
+The gather ceiling above was the motivation for the real fix: a fused Metal
+kernel, `ggml_sparse_msa`, modeled on the GLM engine's `ggml_sparse_mla`
+plumbing already in the Maya tree. One threadgroup per (token, KV head) walks
+the selected blocks in-kernel — rows staged once in threadgroup memory serve
+all 16 query heads of the group — online softmax, causality by per-row
+validity flags. Nothing is gathered, nothing is densified. The ggml plumbing
+ships in this repo as `ggml-sparse-msa.patch` (11 files: op enum + constructor,
+backend split state, CPU supports_op=false, the full Metal pipeline/encode
+path, and `kernel_sparse_msa_*` in misc.metal; bf16/f16/f32 × head_dim
+64/128/256). Maya main: merge 75dc9dd. The kernel is the default attention
+path; `MAYA_MM3_NO_FUSED` restores the hybrid gate above.
+
+Fixture parity (synthetic GGUF vs the numpy oracle): fused rel L2 4.308e-05,
+dense 4.264e-05, graph-op sparse 4.235e-05 — same error class; greedy output
+exact in all three modes. All 8 metal_mm3 ctests pass; verified again from a
+clean rebuild (the ggml copy was deleted and all four patches re-applied).
+
+Live A/B (Maya serve, M5 Max, Maya-XS IQ1_S pack):
+
+| regime | dense | graph-op sparse | fused kernel |
+|---|---|---|---|
+| prefill 1,743 tok | 293 | 89 | 336 |
+| prefill 6,380 tok | 199 | 60 | 281 |
+| prefill 12,562 tok | 132 | 56 | 253 |
+| prefill 24,927 tok | 75 | 53 | 216 |
+| decode @ 10,602 ctx | 2.5 | 12.3 | 17.0 |
+
+### Real-world contexts and the commit barrier
+
+At 53,510 tokens the cross-layer fused graph ran the GPU out of memory
+mid-prefill (the indexer scores cost Tk × 4 heads × T × 4 B per layer; a
+node-count commit barrier is not context-safe). Fix (Maya main 826bec86):
+run_slice also commits when accumulated layers × per-layer byte estimate
+cross a budget (`MAYA_MM3_FUSE_MB`, default 3072 MiB). Results at 53,510
+tokens: prefill 176.7 tok/s fused (175.1 with per-layer commits), decode
+15.16 tok/s (13.15 per-layer). Parity unchanged.
+
+131K context does NOT fit the all-resident engine: prefill died at ~1,125 s
+with the same OOM — 93 GB weights + a cache growing toward 16 GB leaves
+~3 GB of transient headroom, and one layer's scoring buffers at 125K need
+roughly that. 256K is worse (cache alone ~32 GB at BF16). The unblocks, in
+leverage order: chunked indexer scoring (buffers stop growing with
+context), quantized caches (vendor NVFP4 recipe: ~38 KB/token vs ~123),
+and an expert pool that caps resident weights.
+
+### Where the ceiling actually is
+
+546 GB/s ÷ 5.2 GB read per token ≈ 105 tok/s roofline; 17 tok/s is ~16%
+utilization — the engine is overhead/kernel-bound at short context, not
+bandwidth-bound. Deep-research findings (2026-11-28) rank the next work:
+(1) few-row matmul kernels for speculative verification — llama.cpp's
+b11404 notes DFlash2 was slower than serial on M3 Ultra before them, the
+same DSpark result measured here (14.6 vs 16.2); (2) MoE kernel audit
+(tg128 reported +22.2% on M5 Max for a Flash-class GGUF); (3) cache +
+indexer-key quantization (a quantized indexer gave 1.7× indexer decode in
+the vendor stack); (4) cross-layer indexer sharing (GLM-5.2: 1.48× decode;
+adjacent selections overlap 70–100% — needs a quality A/B here). DFlash2
+beats DSpark where both are measured (acceptance 3.67–5.18 vs 3.00–4.41)
+but is SGLang-format only today, and only pays after the verify path is
+fixed.
