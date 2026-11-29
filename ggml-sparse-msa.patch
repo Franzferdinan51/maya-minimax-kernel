@@ -9,11 +9,10 @@ diff --git a/include/ggml.h b/include/ggml.h
  
          GGML_OP_UNARY,
  
-@@ -2740,6 +2741,26 @@
-             struct ggml_tensor  * idx,
+@@ -2741,6 +2742,26 @@
              struct ggml_tensor  * mask,
              float                 scale);
-+
+ 
 +    // sparse GQA attention over block-selected cache rows (MiniMax MSA): each token attends the rows of
 +    //   its selected blocks in its KV head's cache, the G query heads of the group sharing each staged row
 +    //   q    [d, n_head, n_tok]    f32        the queries
@@ -33,9 +32,10 @@ diff --git a/include/ggml.h b/include/ggml.h
 +            float                 scale,
 +            int                   p0,
 +            int                   blk);
- 
++
      // custom operators
  
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
 diff --git a/src/ggml-backend-meta.cpp b/src/ggml-backend-meta.cpp
 --- a/src/ggml-backend-meta.cpp
 +++ b/src/ggml-backend-meta.cpp
@@ -104,7 +104,7 @@ diff --git a/src/ggml-metal/ggml-metal-device.m b/src/ggml-metal/ggml-metal-devi
 +        case GGML_OP_SPARSE_MSA:
 +            return has_simdgroup_reduction &&
 +                (op->src[1]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_F16 ||
-+                 op->src[1]->type == GGML_TYPE_F32) &&
++                 op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_Q4_0) &&
 +                op->src[2]->type == op->src[1]->type &&
 +                (op->src[0]->ne[0] == 64 || op->src[0]->ne[0] == 128 || op->src[0]->ne[0] == 256) &&
 +                ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) &&
@@ -143,18 +143,18 @@ diff --git a/src/ggml-metal/ggml-metal-impl.h b/src/ggml-metal/ggml-metal-impl.h
 diff --git a/src/ggml-metal/ggml-metal-ops.cpp b/src/ggml-metal/ggml-metal-ops.cpp
 --- a/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/src/ggml-metal/ggml-metal-ops.cpp
-@@ -351,6 +351,10 @@
+@@ -350,6 +350,10 @@
+         case GGML_OP_SPARSE_MLA:
              {
                  n_fuse = ggml_metal_op_sparse_mla(ctx, idx);
-             } break;
++            } break;
 +        case GGML_OP_SPARSE_MSA:
 +            {
 +                n_fuse = ggml_metal_op_sparse_msa(ctx, idx);
-+            } break;
+             } break;
          case GGML_OP_SOFT_MAX:
              {
-                 n_fuse = ggml_metal_op_soft_max(ctx, idx);
-@@ -1450,6 +1454,51 @@
+@@ -1450,6 +1454,55 @@
      ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),   5);
      ggml_metal_encoder_set_threadgroup_memory_size(enc, 16*q->ne[0]*ggml_type_size(k->type), 0);
      ggml_metal_encoder_dispatch_threadgroups(enc, (q->ne[1] + nsg - 1)/nsg, q->ne[2], 1, 32, nsg, 1);
@@ -201,7 +201,11 @@ diff --git a/src/ggml-metal/ggml-metal-ops.cpp b/src/ggml-metal/ggml-metal-ops.c
 +    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(v),    3);
 +    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(bidx), 4);
 +    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),   5);
-+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*16*q->ne[0]*ggml_type_size(k->type), 0);
++    // Q4_0 caches stage dequantized floats; other types stage their own element type
++    const size_t msa_smem = k->type == GGML_TYPE_Q4_0
++        ? 2*16*(size_t) q->ne[0]*sizeof(float)
++        : 2*16*(size_t) q->ne[0]*ggml_type_size(k->type);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, msa_smem, 0);
 +    ggml_metal_encoder_dispatch_threadgroups(enc, k->ne[1], q->ne[2], 1, 32, nsg, 1);
  
      return 1;
@@ -220,7 +224,7 @@ diff --git a/src/ggml-metal/ggml-metal-ops.h b/src/ggml-metal/ggml-metal-ops.h
 diff --git a/src/ggml-metal/kernels/misc.metal b/src/ggml-metal/kernels/misc.metal
 --- a/src/ggml-metal/kernels/misc.metal
 +++ b/src/ggml-metal/kernels/misc.metal
-@@ -766,3 +766,122 @@
+@@ -766,3 +766,238 @@
  template [[host_name("kernel_sparse_mla_f32_d128")]] kernel kernel_sparse_mla_f32_t kernel_sparse_mla<float, float4, 128>;
  template [[host_name("kernel_sparse_mla_f32_d256")]] kernel kernel_sparse_mla_f32_t kernel_sparse_mla<float, float4, 256>;
  template [[host_name("kernel_sparse_mla_f32_d512")]] kernel kernel_sparse_mla_f32_t kernel_sparse_mla<float, float4, 512>;
@@ -330,6 +334,122 @@ diff --git a/src/ggml-metal/kernels/misc.metal b/src/ggml-metal/kernels/misc.met
 +    }
 +}
 +
++
++// sparse GQA attention over Q4_0 caches (ggml_sparse_msa with MAYA_MM3_KV_Q4): same walk as
++// kernel_sparse_msa, but the staged rows are dequantized from Q4_0 blocks (32 values per block:
++// an fp16 scale and 16 bytes of nibbles, value = (nibble - 8) * scale) into float threadgroup
++// buffers, so the score/output math is unchanged.  D: head dimension (a multiple of 32).
++template <int D>
++kernel void kernel_sparse_msa_q4(
++        constant ggml_metal_kargs_sparse_msa & args,
++        device const char * q,
++        device const char * k,
++        device const char * v,
++        device const char * ids,
++        device       char * dst,
++        threadgroup float * shk [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    constexpr int NE = D/32;
++    constexpr int NC = 16;
++    constexpr int NB = D/32;   // Q4_0 blocks per row
++
++    const int t    = tgpig.y;
++    const int kvh  = tgpig.x;
++    const int h    = kvh*ntg.y + sgitg;
++    const int qpos = args.p0 + t;
++    const int nthr = ntg.x*ntg.y;
++
++    float qv[NE];
++    float ov[NE];
++    device const float * qp = (device const float *) (q + h*args.nb_q1 + t*args.nb_q2);
++    for (int e = 0; e < NE; ++e) {
++        qv[e] = qp[tiisg + 32*e]*args.scale;
++        ov[e] = 0.0f;
++    }
++    float M = -FLT_MAX/2;
++    float S = 0.0f;
++
++    device const int32_t * ip = (device const int32_t *) (ids + kvh*args.nb_i1 + t*args.nb_i2);
++    device const char * kb = k + (int64_t) kvh*args.nb_k2;
++    device const char * vb = v + (int64_t) kvh*args.nb_v2;
++    threadgroup float * shv = shk + NC*D;
++
++    for (int j = 0; j < args.n_blk; ++j) {
++        const int base = ip[j*args.si0]*args.blk;
++        for (int c0 = 0; c0 < args.blk; c0 += NC) {
++            const int nc = min(NC, args.blk - c0);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            for (int i = tiitg; i < nc*D; i += nthr) {
++                const int c = i/D;
++                const int e = i - c*D;
++                device const uchar * bp = (device const uchar *) (kb + (int64_t) (base + c0 + c)*args.nb_k1) + (e/32)*18;
++                const float d = (float) *((device const half *) bp);
++                const uchar qb = bp[2 + (e % 16)];
++                const int nib = ((e % 32) < 16) ? (qb & 0xF) : (qb >> 4);
++                shk[c*D + e] = (float) (nib - 8)*d;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++
++            float s[NC];
++            bool  vd[NC];
++            float bm = M;
++            for (int c = 0; c < NC; ++c) {
++                vd[c] = c < nc && base + c0 + c <= qpos;
++                if (vd[c]) {
++                    float d = 0.0f;
++                    for (int e = 0; e < NE; ++e) {
++                        d += qv[e]*shk[c*D + tiisg + 32*e];
++                    }
++                    s[c] = simd_sum(d);
++                    bm = max(bm, s[c]);
++                }
++            }
++            const float r = exp(M - bm);
++            S *= r;
++            for (int e = 0; e < NE; ++e) {
++                ov[e] *= r;
++            }
++            M = bm;
++
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            for (int i = tiitg; i < nc*D; i += nthr) {
++                const int c = i/D;
++                const int e = i - c*D;
++                device const uchar * bp = (device const uchar *) (vb + (int64_t) (base + c0 + c)*args.nb_v1) + (e/32)*18;
++                const float d = (float) *((device const half *) bp);
++                const uchar qb = bp[2 + (e % 16)];
++                const int nib = ((e % 32) < 16) ? (qb & 0xF) : (qb >> 4);
++                shv[c*D + e] = (float) (nib - 8)*d;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++
++            for (int c = 0; c < NC; ++c) {
++                if (vd[c]) {
++                    const float p = exp(s[c] - M);
++                    S += p;
++                    for (int e = 0; e < NE; ++e) {
++                        ov[e] += p*shv[c*D + tiisg + 32*e];
++                    }
++                }
++            }
++        }
++    }
++
++    device float * op = (device float *) (dst + h*args.nb_d1 + t*args.nb_d2);
++    const float inv = S == 0.0f ? 0.0f : 1.0f/S;
++    for (int e = 0; e < NE; ++e) {
++        op[tiisg + 32*e] = ov[e]*inv;
++    }
++}
++
++template [[host_name("kernel_sparse_msa_q4_0_d64")]]  kernel decltype(kernel_sparse_msa_q4<64>)  kernel_sparse_msa_q4<64>;
++template [[host_name("kernel_sparse_msa_q4_0_d128")]] kernel decltype(kernel_sparse_msa_q4<128>) kernel_sparse_msa_q4<128>;
++template [[host_name("kernel_sparse_msa_q4_0_d256")]] kernel decltype(kernel_sparse_msa_q4<256>) kernel_sparse_msa_q4<256>;
++
 +typedef decltype(kernel_sparse_msa<bfloat, bfloat4, 64>) kernel_sparse_msa_bf16_t;
 +typedef decltype(kernel_sparse_msa<half, half4, 64>)     kernel_sparse_msa_f16_t;
 +typedef decltype(kernel_sparse_msa<float, float4, 64>)   kernel_sparse_msa_f32_t;
@@ -380,7 +500,7 @@ diff --git a/src/ggml.c b/src/ggml.c
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -6634,6 +6636,42 @@
+@@ -6634,6 +6636,43 @@
      result->src[1] = k;
      result->src[2] = idx;
      result->src[3] = mask;
@@ -401,7 +521,8 @@ diff --git a/src/ggml.c b/src/ggml.c
 +        int                   blk) {
 +    GGML_ASSERT(q->type == GGML_TYPE_F32);
 +    GGML_ASSERT(k->type == v->type &&
-+                (k->type == GGML_TYPE_BF16 || k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32));
++                (k->type == GGML_TYPE_BF16 || k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 ||
++                 k->type == GGML_TYPE_Q4_0));
 +    GGML_ASSERT(bidx->type == GGML_TYPE_I32);
 +    GGML_ASSERT(q->ne[0] == k->ne[0] && k->ne[0] == v->ne[0]);
 +    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && bidx->ne[3] == 1);

@@ -151,3 +151,20 @@ adjacent selections overlap 70–100% — needs a quality A/B here). DFlash2
 beats DSpark where both are measured (acceptance 3.67–5.18 vs 3.00–4.41)
 but is SGLang-format only today, and only pays after the verify path is
 fixed.
+
+## Addendum 2026-11-28 (night): Q4_0 KV cache + the DSpark verdict
+
+- ggml-sparse-msa.patch now also carries a Q4_0 variant of the fused kernel
+  (kernel_sparse_msa_q4_0_d*): caches allocate Q4_0 (~35 KB/token vs ~123 BF16),
+  the insert cpy quantizes, the kernel dequantizes blocks as it gathers.
+  Env: MAYA_MM3_KV_Q4. Maya main 4bd973cd.
+- 131K context, which OOM-died on BF16, now runs: prefill 108.7 tok/s at
+  125K tokens, decode 10.76 tok/s at 125K context. At short context Q4 is
+  ~11% slower than BF16 (20.6 vs 23.1) - it is a capacity tool, opt-in.
+- DSpark measured end-to-end (phase timing): drafter is reference-exact
+  (upstream test PASS), propose 23 ms/round, verify ~35 ms + ~12.5 ms/row.
+  It still loses because the serve verifies greedily only (no speculative
+  sampling) and the default floor/backoff policy parks drafting for most
+  tokens. mul_mv_mma (few-row MMA) was also ported and A/B-tested: no gain
+  here - DSpark verify cost sits in mul_mat_id, which it does not cover.
+  Not shipped; scripts kept in the Maya working notes.
