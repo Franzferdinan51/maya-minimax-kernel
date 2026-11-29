@@ -1,12 +1,75 @@
 # maya-minimax-kernel
 
-A fused Metal kernel for **MiniMax-M3.1-Flash** in [project-maya](https://github.com/Franzferdinan51/project-maya), derived from the Qwen Strata kernel work — so MiniMax runs on a purpose-built kernel instead of ggml-metal's generic path.
+Kernel and engine work for **MiniMax-M3.1-Flash** on Apple Silicon, built around
+[project-maya](https://github.com/Franzferdinan51/project-maya)'s Metal engine
+(M5 Max, 128 GB). Two tracks live here:
 
-## Why
+1. **A fused MoE kernel** (below) — a purpose-built Metal kernel for the MoE
+   block, derived from the Qwen Strata kernel work. Correct and measured; not
+   yet the engine's default path.
+2. **The sparse-attention patch set** (`ggml-sparse-msa.patch`) — the fused
+   block-sparse attention kernel the Maya mm3 engine actually ships with,
+   plus its Q4_0 KV-cache variant. This is the live track; results in
+   [SPARSE-ATTN-RESULTS.md](SPARSE-ATTN-RESULTS.md).
 
-Measured on an M5 Max (128 GB), the stock engine decodes at **19.65 tok/s** while reading ~2.5 GB of expert weights per token — about 9% of peak memory bandwidth. The MoE block runs as ~20 separate ggml ops per layer (three `mul_mat_id` passes, a separate swiglu_oai pass, a 7-add expert sum). The bottleneck is kernel structure, not the model.
+The engine-side changes (graph fusion, the Q4 gates, speculative sampling,
+serve policy) live in project-maya itself; this repo holds the kernel
+artifacts and the measured record.
 
-## What the kernel does
+## Current state (2026-11-28)
+
+The stock engine this work started from decoded at ~19.7 tok/s. After the
+2026-11-28 program, the shipping Maya build (main `6c7f8a9f`) measures:
+
+| workload | result |
+|---|---|
+| decode, chat context | **23.1 tok/s** |
+| prefill @ 53.5K tokens | **176.7 tok/s** |
+| decode @ 53.5K context | 15.2 tok/s |
+| prefill @ 125K tokens (Q4 KV) | **108.7 tok/s** |
+| decode @ 125K context (Q4 KV) | 10.8 tok/s |
+| DSpark speculative decode | 19.0 tok/s — still loses to serial (below) |
+
+What shipped, in order:
+
+- **Cross-layer graph fusion** — layers chained into one ggml graph instead of
+  a commit per layer, with a byte-aware commit barrier
+  (`MAYA_MM3_FUSE_MB`, default 3072 MiB) so long-context prefill graphs can't
+  outgrow Metal memory mid-prefill.
+- **Fused block-sparse attention** (`ggml_sparse_msa`, in
+  `ggml-sparse-msa.patch`) — MiniMax's attention is block-sparse by design
+  (an indexer picks 16 blocks of 128 tokens per query); the engine originally
+  ran it dense with a mask. The fused kernel gathers only the selected blocks:
+  prefill 336 tok/s @ 1.7K tokens (vs 293 dense), decode 17.0 @ 10.6K context
+  (vs 2.5 dense). Fixture parity rel L2 4.3e-05.
+- **Q4_0 KV cache** (`MAYA_MM3_KV_Q4`, same patch) — caches at ~35 KB/token
+  instead of ~123 BF16. 131K context OOM-died on BF16; with Q4 it runs
+  (numbers above). ~11% slower at short context, so it is a capacity tool and
+  stays opt-in.
+- **Speculative sampling for DSpark** (engine-side, opt-in via
+  `spec_sample=1`) — the drafter is reference-exact (checked against a torch
+  fixture) and propose costs only ~23 ms/round, but verification is the wall:
+  ~35 ms + ~12.5 ms per draft row, and under the serve's top-k/top-p sampling
+  the sampling-correct acceptance (34%) runs below the greedy-match rate
+  (48%). Also shipped alongside: draft taps as graph outputs instead of
+  commit barriers (draft-loaded serial 17.2 → 18.5 tok/s) and the confidence
+  floor default 0.7 → 0.3. Net: speculation still loses to the 23.1 serial
+  path on this engine, and the serve rests with DSpark off. The remaining
+  lever is a small-row path for `mul_mat_id` — a few-row MMA verify kernel
+  for the dense side was ported and A/B-tested and changed nothing, because
+  verify cost sits in the MoE path it doesn't cover.
+
+## The fused MoE kernel
+
+### Why
+
+Measured on an M5 Max (128 GB), the stock engine decoded at **19.65 tok/s**
+while reading ~2.5 GB of expert weights per token — about 9% of peak memory
+bandwidth. The MoE block runs as ~20 separate ggml ops per layer (three
+`mul_mat_id` passes, a separate swiglu_oai pass, a 7-add expert sum). The
+bottleneck is kernel structure, not the model.
+
+### What the kernel does
 
 Two dispatches per MoE layer replace the whole block:
 
@@ -15,11 +78,11 @@ Two dispatches per MoE layer replace the whole block:
 
 **Expert balance:** threadgroups slice the output rows uniformly and every threadgroup loops all k routed experts itself, so routed load spreads evenly by construction — no threadgroup waits on a hot expert.
 
-## Model geometry (from the GGUF)
+### Model geometry (from the GGUF)
 
 60 layers (3 dense lead, 57 MoE), hidden 6144, expert FF 3072, 128 experts, top-4, swiglu_oai alpha 1.702 / limit 7.0. Experts are **not** one format: the pack mixes IQ1_S (50 B / 256 values) with per-layer IQ2_XXS bumps (66 B / 256) on the sensitive matrices — gate/up/down can differ within a single layer, and the kernels cover every pairing.
 
-## Status (2026-11-21)
+### MoE kernel status (2026-11-21)
 
 Correct and fully general, at par on plain decode. The expert-major window
 revision is built and measured (below): ahead of stock in the 2026-11-21
@@ -59,6 +122,25 @@ serve A/B, with an honest caveat about cross-day stock variance.
   (lm_head ~1.0 GB, shared experts ~2.2 GB, routed ~2.5 GB at top-4), so
   single-token decode caps near bandwidth; 50-100+ tok/s runs through
   speculation yield, not through the plain path.
+
+## What's next
+
+- A small-row `mul_mat_id` path (the verify-cost lever above) — the one
+  change that could flip speculative decoding positive on this engine, and
+  the prerequisite for DFlash2 paying off.
+- Expert streaming (a paged expert pool: GPU hot experts, RAM warm tier,
+  SSD cold store) — a headroom lever on unified memory: it makes 256K
+  context fit alongside Q4 KV rather than making decode faster.
+- A Strata port of the whole stack, following the DeepSeek engine
+  transplant precedent.
+
+## Files
+
+- `ggml-sparse-msa.patch` — the shipping sparse-attention + Q4 KV patch for
+  project-maya's ggml chain.
+- `ggml-mm3-fused.patch`, `moe_mm3.metal` — the fused MoE kernel.
+- `SPARSE-ATTN-RESULTS.md` — the measured record, addendum by addendum.
+- `INDEXER-PROTOTYPE.md`, `DESIGN.md`, `PRIOR-ART.md` — design notes.
 
 ## Credits
 
