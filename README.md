@@ -141,6 +141,13 @@ serve A/B, with an honest caveat about cross-day stock variance.
   transplant precedent — the MiniMax family registration landed in the
   local Strata tree 2026-11-28 (setup tables, set recognition, fit
   rules); the strata-mm3 engine transplant itself remains.
+- 256K, second attempt: the indexer key cache is Q4_0 now too
+  (MAYA_MM3_IKC_Q4), so no cache grows in BF16. 150K context is
+  PROVEN (148,410-token prefill at 133.4 tok/s, decode 9.89 tok/s,
+  pool + both Q4 caches). Cross-layer indexer reuse
+  (MAYA_MM3_IKC_SHARE=2) adds +7.2% prefill and decode at 53K,
+  shipped opt-in. The block-summary two-stage scan is the remaining
+  idea for making the indexer scan sub-linear.
 
 ## Files
 

@@ -237,3 +237,50 @@ recognises a folder of the set by name and size, minimax_fit.py carries
 the resident-vs-pool fit rules, and the models.py preview names the set
 and states its Maya-engine status. The engine component itself
 (strata-mm3, a transplant of the Maya engine above) is the remaining step.
+## Addendum 2026-11-28 (night): all-quantized caches, 150K proven, indexer reuse
+
+**Upstream v1.1.85 merged** into the fork's main (Inkling 2 Small
+support, ik2 multi-GPU split, bench fixes; one conflict in
+serve/models.py resolved by keeping both sides). Its multi-GPU is
+several NVIDIA cards inside one Linux PC - there is no cross-machine
+GPU tie-in. Fixture exact, 8/8 tests pass.
+
+**The indexer key cache is Q4_0 now (Maya main fc6ca89a,
+MAYA_MM3_IKC_Q4).** It was the last BF16 cache at ~61 KB/token and the
+named wall in the 256K failure. At Q4_0 it costs ~15 KB/token: the
+insert cpy quantizes, the scores mul_mat reads Q4_0 directly (queries
+cast to F32 on that path - ggml-metal has no Q4_0 x BF16 mul_mat
+pipeline). Fixture signature 1.198e-02 on the synthetic oracle -
+block picks flip on random-weight score ties; the trained indexer's
+scores have margins. Owner directive behind the change: no BF16
+caches, quantized everything.
+
+**150K context PROVEN** (the target replaced 256K): expert pool
+68 GiB + Q4 KV + Q4 indexer cache, 148,410-token prompt - prefill
+133.4 tok/s with no out-of-memory, decode 9.89 tok/s at 148K context.
+The serve's resting posture is now the 65K config with both caches
+quantized by default (20.44 tok/s short-context, text verified
+coherent).
+
+**Cross-layer indexer reuse shipped opt-in (Maya main e396d215,
+MAYA_MM3_IKC_SHARE=N, default off).** Layers with il % N != 0 skip
+their indexer scan and reuse the previous scoring layer's kept
+blocks; the shared set lives inside the fused graph segment and is
+reset at every commit and router cut, so it never crosses a segment
+boundary (pool mode, which cuts every layer, never reuses in v1).
+A/B at 53,510 tokens, resident, both caches Q4: share 2 gave prefill
+243.1 vs 226.8 tok/s and decode 13.66 vs 12.74 tok/s - +7.2% on both.
+Temperature-0 output drift is paraphrase-level: same facts, same
+structure, different wording. Side observation: the quantized caches
+also raised 53K prefill from the BF16 era's 176.7 to 226.8 tok/s -
+the indexer scan was a prefill cost too, not only a decode one.
+
+**On shrinking the 93 GB pack itself:** it is already IQ1_S
+(~1.75 bits/weight). The only smaller formats are ternary (~1.6
+bits, ~85 GB) applied on top of an already-quantized source - error
+stacked on error - or expert pruning at a measured quality cost.
+The clean route would need the ~856 GB full-precision source. With
+the expert pool, the 93 GB is mostly a disk figure anyway (76.9 GB
+resident at a 68 GiB pool budget), and decode reads active experts
+only (~5.2 GB/token), so a smaller pack would not decode faster.
+Verdict: the pack is as small as it usefully gets.
