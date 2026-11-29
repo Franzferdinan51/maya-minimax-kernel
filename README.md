@@ -125,14 +125,22 @@ serve A/B, with an honest caveat about cross-day stock variance.
 
 ## What's next
 
-- A small-row `mul_mat_id` path (the verify-cost lever above) — the one
-  change that could flip speculative decoding positive on this engine, and
-  the prerequisite for DFlash2 paying off.
-- Expert streaming (a paged expert pool: GPU hot experts, RAM warm tier,
-  SSD cold store) — a headroom lever on unified memory: it makes 256K
-  context fit alongside Q4 KV rather than making decode faster.
+- ~~A small-row `mul_mat_id` path~~ — investigated and closed
+  2026-11-28: the matrix path is slightly worse at 8-31 rows, and the
+  verify slope is IQ dequant plus per-(token, expert) traffic with no
+  expert reuse to exploit. Speculative decoding cannot beat the 23.1
+  tok/s serial path on this engine and model; a DFlash2-class drafter is
+  the only lever left, and it is a drafter problem, not a kernel one.
+- ~~Expert streaming~~ — shipped 2026-11-28 (Maya main, opt-in
+  `MAYA_MM3_POOL_GB`): the GLM ExpertPool serves mm3, fixture-exact,
+  warm decode 19.1 tok/s at a 68 GiB budget. It buys headroom, not
+  speed. A 256K attempt with pool + Q4 KV still ran out of memory at
+  ~147K tokens: the indexer key cache (BF16, ~61 KB/token) is the
+  remaining wall, and quantizing it is the next lever for 256K.
 - A Strata port of the whole stack, following the DeepSeek engine
-  transplant precedent.
+  transplant precedent — the MiniMax family registration landed in the
+  local Strata tree 2026-11-28 (setup tables, set recognition, fit
+  rules); the strata-mm3 engine transplant itself remains.
 
 ## Files
 

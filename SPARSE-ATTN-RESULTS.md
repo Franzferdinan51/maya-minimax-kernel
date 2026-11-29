@@ -183,3 +183,57 @@ fixed.
 - League table (600 tok diesel, short ctx): serial 23.1-23.2; DSpark
   greedy 19.0 (t0); spec sampling 19.0 (t1). Remaining lever for any
   speculation win: verify cost (mul_mat_id small-row path, ~12.5 ms/row).
+
+## Addendum 2026-11-28 (late): the verify question closed, expert streaming shipped
+
+**Speculative decoding - the verify-cost investigation is closed.** Three
+kernel probes plus a configuration probe, all on the production pack:
+
+- A few-row MMA verify kernel for the dense side (llama.cpp's mul_mv_mma,
+  ported): no change (DSpark 17.4 vs 17.6, serial 23.06 vs 23.09). Verify
+  cost does not live in the dense matmuls.
+- Lowering ggml-metal's mul_mat_id matrix-path threshold (32 -> 8 rows):
+  slightly WORSE (greedy 18.31 vs 19.04; spec sampling 17.99 vs 18.96).
+  The simdgroup-matrix path's grouping overhead does not pay at 8-31 rows.
+- Full verify windows (no confidence floor, no backoff, speculative
+  sampling): 12.84 tok/s, 313 of 1985 drafts kept (15.8%). Per-position
+  acceptance decays too fast - the drafter, not the kernel, is the ceiling
+  at useful windows (34% at the truncated window, 48% greedy-match).
+
+The remaining slope (~12.5 ms per verify row) is the IQ formats' dequant
+plus per-(token, expert) weight traffic at ~200 GB/s effective; at top-4 of
+128 experts, tokens in a window almost never share an expert, so there is
+no reuse for a smarter kernel to exploit. Verdict: speculative decoding
+cannot beat the 23.1 tok/s serial path on this engine and model. DSpark
+stays shipped-but-off; a better drafter (DFlash2 class) is the only lever
+left, and it is a drafter problem, not a kernel problem.
+
+**Expert streaming shipped (Maya main, opt-in MAYA_MM3_POOL_GB).** The GLM
+engine's ExpertPool now serves mm3: the routed experts stay in the GGUF
+and page into a slot pool; the forward graph cuts at every router (route
+segment writes carries, the host maps top-k ids to slots with ensure(),
+the experts segment runs mul_mat_id on the pool tensors). Fixture parity
+is identical to the all-resident path (rel L2 4.308e-05, greedy exact),
+including under a 12-slot budget where eviction churns constantly. Live on
+the XS pack with a 68 GiB budget: 73.2 GB pool of 83.7 GB experts, engine
+RSS 76.9 GB against ~97 GB resident; warm decode 19.1 tok/s against 23.1
+resident - the graph cuts and residual misses are the price, as expected:
+this is a headroom mode, not a speed mode.
+
+**256K attempt (pool 68 GiB + Q4 KV, 249,810-token prompt): FAILED.**
+Prefill died at 146,944 tokens (~59%) after 1,921 s with a Metal
+out-of-memory error - the same wall BF16 hit at 131K, just further out.
+What still grows unchecked is the indexer key cache: it stays BF16 at
+~61,440 B/token (~9 GB at 147K, ~15 GB at 250K) on top of the pool, the
+Q4 KV and per-layer scoring transients. Proven ceilings today: 131K
+context with the Q4 KV alone (125,010-token prefill completed, decode
+10.76 tok/s); ~147K tokens reached with pool + Q4. Quantizing the
+indexer key cache is the named next lever for 256K - not done.
+
+**Strata registration landed** (local strata tree): the MiniMax family is
+registered in setup.py (peasantsmith repo pinned at 0ac57407, SHA-256
+tables for the Maya-XS and Maya-S sets), strata_control/minimax_sets.py
+recognises a folder of the set by name and size, minimax_fit.py carries
+the resident-vs-pool fit rules, and the models.py preview names the set
+and states its Maya-engine status. The engine component itself
+(strata-mm3, a transplant of the Maya engine above) is the remaining step.
