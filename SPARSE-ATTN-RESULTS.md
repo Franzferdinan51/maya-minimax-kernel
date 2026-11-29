@@ -168,3 +168,18 @@ fixed.
   tokens. mul_mv_mma (few-row MMA) was also ported and A/B-tested: no gain
   here - DSpark verify cost sits in mul_mat_id, which it does not cover.
   Not shipped; scripts kept in the Maya working notes.
+
+## Addendum 2026-11-28 (late): speculative sampling + tap outputs
+
+- Speculative sampling implemented in the mm3 serve (Maya main 6c7f8a9f):
+  drafts drawn from the drafter distribution, accepted w.p. min(1, p/q)
+  against the serve's exact shaped distribution, residual correction on
+  rejection. OPT-IN (GEN spec_sample=1 / MAYA_MM3_SPEC_SAMPLE) because
+  measured acceptance (34%) runs below the greedy-match walk (48%) under
+  this serve's top-k/top-p truncation, and both lose to plain serial.
+- Draft taps are now graph outputs read at segment end (were commit
+  barriers): draft-loaded serial 17.2 -> 18.5 tok/s. Confidence floor
+  default 0.7 -> 0.3.
+- League table (600 tok diesel, short ctx): serial 23.1-23.2; DSpark
+  greedy 19.0 (t0); spec sampling 19.0 (t1). Remaining lever for any
+  speculation win: verify cost (mul_mat_id small-row path, ~12.5 ms/row).
